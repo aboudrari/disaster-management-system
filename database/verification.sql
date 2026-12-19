@@ -1,328 +1,110 @@
+-- TEST 1: Row counts (run after schema + seed_data)
+SELECT 'roles' AS tbl, COUNT(*) FROM roles                   -- 3
+UNION ALL SELECT 'users', COUNT(*) FROM users                 -- 3
+UNION ALL SELECT 'organizations', COUNT(*) FROM organizations -- 2
+UNION ALL SELECT 'disaster_types', COUNT(*) FROM disaster_types -- 3
+UNION ALL SELECT 'locations', COUNT(*) FROM locations         -- 2
+UNION ALL SELECT 'disasters', COUNT(*) FROM disasters         -- 2
+UNION ALL SELECT 'response_teams', COUNT(*) FROM response_teams -- 2
+UNION ALL SELECT 'missions', COUNT(*) FROM missions           -- 4
+UNION ALL SELECT 'reports', COUNT(*) FROM reports             -- 2
+UNION ALL SELECT 'shelters', COUNT(*) FROM shelters           -- 3
+UNION ALL SELECT 'audit_log', COUNT(*) FROM audit_log;        -- 0
 
--- ============================================================
--- SENTINEL
--- DATABASE VERIFICATION
--- Purpose:
--- Verify PL/pgSQL functions, procedures, triggers,
--- inventory consistency, incident history and shelter capacity.
---
--- This file is designed for read-only verification.
--- Trigger behavior tests use temporary changes inside
--- exception-safe subtransactions.
--- ============================================================
 
-
--- ============================================================
--- TEST 01: Verify Functions and Procedure
--- Expected: 8 routines.
--- ============================================================
-
+-- TEST 2: ON DELETE CASCADE (deleting disaster 1 removes its missions and reports)
+BEGIN;
+DELETE FROM disasters WHERE disaster_id = 1;
 SELECT
-    routine_name,
-    routine_type,
-    routine_schema
-FROM information_schema.routines
-WHERE routine_schema = 'public'
-  AND routine_name IN (
-      'get_shelter_availability',
-      'get_resource_stock_status',
-      'record_inventory_transaction',
-      'update_inventory_balance',
-      'prevent_inventory_transaction_changes',
-      'record_incident_status_history',
-      'audit_incident_changes',
-      'validate_shelter_capacity'
-  )
-ORDER BY routine_type, routine_name;
+  (SELECT COUNT(*) FROM disasters) AS disasters,   -- 1
+  (SELECT COUNT(*) FROM missions)  AS missions,    -- 1 (only the Harbor Fire mission is left)
+  (SELECT COUNT(*) FROM reports)   AS reports,     -- 1
+  (SELECT COUNT(*) FROM shelters)  AS shelters;    -- 3 (no foreign key to disasters)
+ROLLBACK;
 
 
--- ============================================================
--- TEST 02: Verify Triggers
--- Expected: 5 triggers.
--- ============================================================
+-- TEST 3: CHECK constraints (each statement must FAIL; run one at a time)
+-- 3a: occupancy above capacity -> violates shelters check
+INSERT INTO shelters (organization_id, shelter_name, location_id, capacity, current_occupancy)
+VALUES (1, 'Bad Shelter', 1, 50, 80);
 
+-- 3b: end date before start date -> violates disasters check
+INSERT INTO disasters (title, type_id, location_id, organization_id, start_date, end_date, created_by)
+VALUES ('Bad Dates', 1, 1, 1, '2026-12-10', '2026-12-01', 2);
+
+
+-- TEST 4: sp_log_report (function with validation)
+-- 4a: error cases write nothing
+SELECT sp_log_report(999, 2, 'x', 5);    -- ERROR: Disaster not found.
+SELECT sp_log_report(1, 2, 'x', -5);     -- ERROR: Rescued cannot be negative.
+
+-- 4b: success case
+BEGIN;
+SELECT sp_log_report(1, 2, 'Water level update', 15);
 SELECT
-    trigger_name,
-    event_object_table AS table_name,
-    event_manipulation AS event,
-    action_timing AS timing,
-    action_orientation AS orientation
-FROM information_schema.triggers
-WHERE trigger_schema = 'public'
-  AND trigger_name IN (
-      'trg_update_inventory_balance',
-      'trg_prevent_inventory_transaction_changes',
-      'trg_record_incident_status_history',
-      'trg_audit_incident_changes',
-      'trg_validate_shelter_capacity'
-  )
-ORDER BY event_object_table, trigger_name;
+  (SELECT COUNT(*) FROM reports) AS reports,                                  -- 3
+  (SELECT COUNT(*) FROM audit_log WHERE table_name = 'reports') AS audit_rows; -- 1
+ROLLBACK;
 
 
--- ============================================================
--- TEST 03: Verify Shelter Availability Function
--- ============================================================
+-- TEST 5: fn_coords
+SELECT fn_coords(35.185566, 33.382276) AS north_east,   -- 35.1856°N 33.3823°E
+       fn_coords(-33.9249, 18.4241)    AS south_east;   -- 33.9249°S 18.4241°E
 
+
+-- TEST 6: fn_city_report
+SELECT * FROM fn_city_report('Nicosia');     -- 1 disaster, 3 missions, 2 shelters
+SELECT * FROM fn_city_report('Famagusta');   -- 1 disaster, 1 mission, 1 shelter
+
+
+-- TEST 7: audit trigger on disasters
+BEGIN;
+INSERT INTO disasters (title, type_id, location_id, organization_id, severity, affected_people, start_date, created_by)
+VALUES ('Test Quake', 2, 1, 1, 'Low', 10, '2026-12-05', 2);              -- logged (INSERT)
+UPDATE disasters SET affected_people = 300 WHERE title = 'Test Quake';    -- NOT logged
+UPDATE disasters SET status = 'Contained'  WHERE title = 'Test Quake';    -- logged (UPDATE)
+SELECT action, details FROM audit_log ORDER BY log_id;
+-- expected: 2 rows -> INSERT 'New disaster: Test Quake', UPDATE 'Status: Active -> Contained, ...'
+ROLLBACK;
+
+
+-- TEST 8: shelter trigger
+-- 8a: reaching capacity makes the shelter Full
+BEGIN;
+UPDATE shelters SET current_occupancy = 100 WHERE shelter_name = 'Harbor School Gym';
+SELECT s.status,
+       (SELECT COUNT(*) FROM audit_log WHERE table_name = 'shelters') AS audit_rows
+FROM shelters s WHERE s.shelter_name = 'Harbor School Gym';
+-- expected: Full, 1
+ROLLBACK;
+
+-- 8b: dropping below capacity reopens it
+BEGIN;
+UPDATE shelters SET current_occupancy = 100 WHERE shelter_name = 'Harbor School Gym';
+UPDATE shelters SET current_occupancy = 80  WHERE shelter_name = 'Harbor School Gym';
+SELECT s.status,
+       (SELECT COUNT(*) FROM audit_log WHERE table_name = 'shelters') AS audit_rows
+FROM shelters s WHERE s.shelter_name = 'Harbor School Gym';
+-- expected: Open, 2
+ROLLBACK;
+
+
+-- TEST 9: DeleteDisasterSecure
+-- 9a: Citizen (user 3) must be refused. Run alone, no BEGIN.
+CALL DeleteDisasterSecure(2, 3);     -- ERROR: Permission denied
+
+-- 9b: Admin (user 1) is allowed
+BEGIN;
+CALL DeleteDisasterSecure(2, 1);
 SELECT
-    s.name AS shelter_name,
-    availability.shelter_capacity,
-    availability.occupied_spots,
-    availability.available_spots,
-    availability.occupancy_percentage
-FROM public.shelters AS s
-CROSS JOIN LATERAL
-    public.get_shelter_availability(s.id) AS availability
-ORDER BY s.name
-LIMIT 5;
+  (SELECT COUNT(*) FROM disasters) AS disasters,                              -- 1
+  (SELECT COUNT(*) FROM audit_log WHERE action = 'DELETE') AS delete_logs;    -- 1 (written by the trigger)
+ROLLBACK;
 
 
--- ============================================================
--- TEST 04: Verify Resource Stock Status Function
--- ============================================================
-
+-- TEST 10: Final check, everything is back to the start
 SELECT
-    ri.item_name,
-    rl.name AS location_name,
-    stock.quantity_on_hand,
-    stock.minimum_stock_level,
-    stock.stock_status
-FROM public.resource_items AS ri
-INNER JOIN public.resource_locations AS rl
-    ON rl.organization_id = ri.organization_id
-CROSS JOIN LATERAL
-    public.get_resource_stock_status(ri.id, rl.id) AS stock
-WHERE ri.is_active = TRUE
-  AND rl.is_active = TRUE
-ORDER BY ri.item_name, rl.name
-LIMIT 10;
-
-
--- ============================================================
--- TEST 05: Verify Inventory Ledger Consistency
--- Compare stored balances with transaction history.
---
--- NOTE:
--- Adjustment is treated as a positive movement.
--- ============================================================
-
-WITH transaction_totals AS (
-    SELECT
-        resource_item_id,
-        resource_location_id,
-        SUM(
-            CASE
-                WHEN transaction_type IN (
-                    'receipt',
-                    'return',
-                    'transfer_in',
-                    'adjustment'
-                )
-                THEN quantity
-
-                WHEN transaction_type IN (
-                    'dispatch',
-                    'transfer_out'
-                )
-                THEN -quantity
-
-                ELSE 0
-            END
-        ) AS ledger_balance
-    FROM public.inventory_transactions
-    GROUP BY
-        resource_item_id,
-        resource_location_id
-)
-SELECT
-    ri.item_name,
-    rl.name AS location_name,
-    ib.quantity_on_hand,
-    COALESCE(tt.ledger_balance, 0) AS ledger_balance,
-    CASE
-        WHEN ib.quantity_on_hand =
-             COALESCE(tt.ledger_balance, 0)
-        THEN 'MATCH'
-        ELSE 'MISMATCH'
-    END AS verification_status
-FROM public.inventory_balances AS ib
-INNER JOIN public.resource_items AS ri
-    ON ib.resource_item_id = ri.id
-INNER JOIN public.resource_locations AS rl
-    ON ib.resource_location_id = rl.id
-LEFT JOIN transaction_totals AS tt
-    ON tt.resource_item_id = ib.resource_item_id
-   AND tt.resource_location_id = ib.resource_location_id
-ORDER BY ri.item_name;
-
-
--- ============================================================
--- TEST 06: Verify Incident Status History
--- Displays the latest recorded status transitions.
--- ============================================================
-
-SELECT
-    i.incident_code,
-    h.previous_status,
-    h.new_status,
-    h.reason,
-    h.changed_at
-FROM public.incident_status_history AS h
-INNER JOIN public.incidents AS i
-    ON i.id = h.incident_id
-ORDER BY h.changed_at DESC
-LIMIT 10;
-
-
--- ============================================================
--- TEST 07: Verify Incident Audit Logs
--- Displays the latest incident audit records.
--- ============================================================
-
-SELECT
-    action,
-    entity_table,
-    entity_id,
-    old_values->>'status' AS old_status,
-    new_values->>'status' AS new_status,
-    occurred_at
-FROM public.audit_logs
-WHERE entity_table = 'incidents'
-ORDER BY occurred_at DESC
-LIMIT 10;
-
-
--- ============================================================
--- TEST 08: Verify Inventory Transaction Immutability
--- Expected: UPDATE is rejected by the trigger.
---
--- The nested exception block rolls back the attempted update.
--- No permanent data modification occurs.
--- ============================================================
-
-DO $$
-DECLARE
-    v_transaction_id UUID;
-    v_error_message TEXT;
-    v_blocked BOOLEAN := FALSE;
-BEGIN
-    SELECT id
-    INTO v_transaction_id
-    FROM public.inventory_transactions
-    LIMIT 1;
-
-    IF v_transaction_id IS NULL THEN
-        RAISE EXCEPTION 'No inventory transaction available for testing';
-    END IF;
-
-    BEGIN
-        UPDATE public.inventory_transactions
-        SET notes = COALESCE(notes, '') || ' verification test'
-        WHERE id = v_transaction_id;
-
-    EXCEPTION WHEN OTHERS THEN
-        GET STACKED DIAGNOSTICS
-            v_error_message = MESSAGE_TEXT;
-
-        IF v_error_message LIKE '%cannot be updated or deleted%'
-           OR v_error_message LIKE '%immutable%'
-        THEN
-            v_blocked := TRUE;
-        ELSE
-            RAISE;
-        END IF;
-    END;
-
-    IF NOT v_blocked THEN
-        RAISE EXCEPTION
-            'FAIL: Inventory transaction update was not blocked';
-    END IF;
-
-    RAISE NOTICE
-        'PASS: Inventory transaction update was blocked';
-END $$;
-
-
--- ============================================================
--- TEST 09: Verify Shelter Capacity Protection
--- Expected: An additional active assignment is rejected
--- when the shelter is already at capacity.
---
--- Changes inside the nested exception block are rolled back.
--- ============================================================
-
-DO $$
-DECLARE
-    v_shelter_id UUID;
-    v_person_id UUID;
-    v_assigned_by UUID;
-    v_error_message TEXT;
-    v_blocked BOOLEAN := FALSE;
-BEGIN
-    SELECT
-        s.id,
-        ap.id,
-        sa.assigned_by
-    INTO
-        v_shelter_id,
-        v_person_id,
-        v_assigned_by
-    FROM public.shelters AS s
-    INNER JOIN public.affected_persons AS ap
-        ON ap.incident_id = s.incident_id
-       AND ap.full_name = 'Jamie Wilson'
-    INNER JOIN public.shelter_assignments AS sa
-        ON sa.shelter_id = s.id
-       AND sa.checked_out_at IS NULL
-    WHERE s.name = 'Community Emergency Shelter'
-    LIMIT 1;
-
-    IF v_shelter_id IS NULL
-       OR v_person_id IS NULL
-       OR v_assigned_by IS NULL
-    THEN
-        RAISE NOTICE
-            'SKIPPED: Required shelter test records were not found';
-        RETURN;
-    END IF;
-
-    BEGIN
-        UPDATE public.shelters
-        SET capacity = 1
-        WHERE id = v_shelter_id;
-
-        INSERT INTO public.shelter_assignments (
-            person_id,
-            shelter_id,
-            assigned_by
-        )
-        VALUES (
-            v_person_id,
-            v_shelter_id,
-            v_assigned_by
-        );
-
-    EXCEPTION WHEN OTHERS THEN
-        GET STACKED DIAGNOSTICS
-            v_error_message = MESSAGE_TEXT;
-
-        IF v_error_message LIKE '%Shelter capacity exceeded%'
-        THEN
-            v_blocked := TRUE;
-        ELSE
-            RAISE;
-        END IF;
-    END;
-
-    IF NOT v_blocked THEN
-        RAISE EXCEPTION
-            'FAIL: Shelter capacity trigger did not block the assignment';
-    END IF;
-
-    RAISE NOTICE
-        'PASS: Shelter capacity trigger blocked the extra assignment';
-END $$;
-
-
--- ============================================================
--- END OF VERIFICATION
--- ============================================================
+  (SELECT COUNT(*) FROM disasters) AS disasters,   -- 2
+  (SELECT COUNT(*) FROM missions)  AS missions,    -- 4
+  (SELECT COUNT(*) FROM reports)   AS reports,     -- 2
+  (SELECT COUNT(*) FROM audit_log) AS audit_log;   -- 0
